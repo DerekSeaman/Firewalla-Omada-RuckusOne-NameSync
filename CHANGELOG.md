@@ -26,6 +26,13 @@
 - Ruckus One: a sign-in reply without a token lists only its field names, not
   its contents.
 
+### Fixed
+
+- Ruckus One: every sync without `--force-all` failed with
+  `fetching WiFi clients failed (HTTP 404)`, because Ruckus One no longer
+  answers the deprecated `GET /clients` call. The WiFi client list now comes
+  from its replacement, `POST /venues/aps/clients/query`.
+
 ## 1.3.1
 
 ### Changed
