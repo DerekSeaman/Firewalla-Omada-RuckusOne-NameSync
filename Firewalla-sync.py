@@ -1276,34 +1276,47 @@ class RuckusPlatform(Platform):
             return None
 
         self._authenticate()
-        url = f'{self._api_base}/clients'
+        url = f'{self._api_base}/venues/aps/clients/query'
         macs: set[str] = set()
         rows_seen = 0
 
         def fetch_page(page: int):
+            nonlocal rows_seen
             try:
                 response = self._send(
-                    'get', url, params={'page': page, 'size': _RUCKUS_PAGE_SIZE},
+                    'post', url, json={
+                        'fields':    ['macAddress'],
+                        # A fixed order, so no client moves between pages
+                        'sortField': 'macAddress',
+                        'sortOrder': 'ASC',
+                        'page':      page,
+                        'pageSize':  _RUCKUS_PAGE_SIZE,
+                    },
                 )
                 response.raise_for_status()
                 data = response.json()
             except (requests.exceptions.RequestException, ValueError) as e:
                 print("FAILED")
                 raise self._fetch_failure('fetching WiFi clients', e) from e
-            if not isinstance(data, list):
+            rows = data.get('data') if isinstance(data, dict) else None
+            if not isinstance(rows, list):
                 print("FAILED")
                 raise SyncError(
-                    f"  /clients returned {type(data).__name__} instead of a list.",
+                    "  /venues/aps/clients/query returned no 'data' list — "
+                    "the API response format may have changed.",
                     EXIT_API_ERROR,
                 )
-            return data, False   # no "last page" flag; an empty page ends it
+            rows_seen += len(rows)
+            # Without a usable total, paging runs until an empty page
+            total = data.get('totalCount')
+            return rows, isinstance(total, int) and 0 < total <= rows_seen
 
         print("  Fetching WiFi clients...", end=' ', flush=True)
-        for rows in _paginate(fetch_page, what='WiFi clients'):
-            rows_seen += len(rows)
+        # Pages start at 1 here; page 0 returns the same rows as page 1
+        for rows in _paginate(fetch_page, first_page=1, what='WiFi clients'):
             for client in rows:
                 if isinstance(client, dict):
-                    mac = _normalize_mac(client.get('mac'))
+                    mac = _normalize_mac(client.get('macAddress'))
                     if mac:
                         macs.add(mac)
 
@@ -1312,8 +1325,8 @@ class RuckusPlatform(Platform):
             # report every device as NOT FOUND and exit 0.
             print("FAILED")
             raise SyncError(
-                f"  /clients returned {rows_seen} clients, but none had a readable "
-                "'mac' field — the API response format may have changed.",
+                f"  /venues/aps/clients/query returned {rows_seen} clients, but none had "
+                "a readable 'macAddress' field — the API response format may have changed.",
                 EXIT_API_ERROR,
             )
 

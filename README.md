@@ -316,7 +316,7 @@ goes to stdout; error messages go to stderr — both are captured, in order, by
 | `Config file 'secrets.conf' could not be read` | The user running the script (e.g. a cron user) has no permission to read it | Run the script as the file's owner, or change the owner with `chown` |
 | `… appears more than once in Firewalla` | Same MAC seen by several Firewalla boxes with different names | Rename the device consistently in Firewalla; until then, the alphabetically first name is used |
 | `Done with errors (exit code 4)` | Some devices failed to update | See the `[FAILED]` lines and warnings above it |
-| `/clients returned N clients, but none had a readable 'mac' field` | Ruckus One changed its client list format | Nothing was synced to Ruckus One; the script needs updating for the new format |
+| `/venues/aps/clients/query returned N clients, but none had a readable 'macAddress' field` or `returned no 'data' list` | Ruckus One changed its client list format | Nothing was synced to Ruckus One; the script needs updating for the new format |
 | `'secrets.conf' is not valid UTF-8 text` | The file was saved in another encoding | Re-save `secrets.conf` as UTF-8 |
 | `Firewalla returned no devices …` (exit code 3) | The Firewalla API answered with an empty device list | Check `FIREWALLA_API_TOKEN` and `FIREWALLA_MSP_ID`, and that the MSP account has boxes online |
 
