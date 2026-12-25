@@ -33,17 +33,18 @@ see my blog post:
 1. Reads credentials from `secrets.conf`
 2. Fetches the full device list from the Firewalla MSP API
 3. Filters out entries with invalid/missing MAC addresses or empty names, and
-   keeps only the first entry when a MAC appears more than once (e.g. seen by
-   several Firewalla boxes); conflicting names are reported as a warning
+   keeps one entry per MAC when several Firewalla boxes have seen the same
+   device; if their names differ, the alphabetically first one is used and a
+   warning is printed
 4. For each selected platform:
    - Pushes updated names and prints a per-platform summary
    - **Omada:** authenticates directly to the controller REST API, reads the
      current client names, then only pushes names that have changed
-   - **Ruckus One:** fetches known WiFi client MACs and current aliases
-     first, then only pushes names that have changed — devices not
-     recognized by Ruckus are reported as "not found" without making
-     an API call. Use `--force-all` to push every Firewalla device
-     regardless of whether Ruckus has seen it before
+   - **Ruckus One:** reads the connected WiFi clients and the current
+     aliases, then only pushes names that have changed. Use `--force-all`
+     to push every Firewalla device, whether or not Ruckus knows it
+   - Devices the platform doesn't know are reported as "not found" without
+     making an API call for each
 
 ## Requirements
 
@@ -81,6 +82,9 @@ OMADA_USERNAME=your_omada_username
 OMADA_PASSWORD=your_omada_password
 OMADA_SITE=Default
 OMADA_VERIFY_SSL=true
+# Optional:
+# OMADA_CA_CERT=/path/to/omada.pem
+# OMADA_ALLOW_HTTP=true
 
 # Ruckus One — only required when using --platform ruckus
 RUCKUS_CLIENT_ID=your_client_id_here
@@ -99,7 +103,9 @@ RUCKUS_REGION=us
 | `OMADA_USERNAME` | An Omada admin account username |
 | `OMADA_PASSWORD` | Password for the Omada admin account |
 | `OMADA_SITE` | The site name as shown in the Omada controller UI (default: `Default`) |
-| `OMADA_VERIFY_SSL` | Set to `false` only if your controller uses a self-signed certificate. `true`/`false` (also `yes`/`no`, `1`/`0`, `on`/`off`); any other value is a configuration error |
+| `OMADA_VERIFY_SSL` | Set to `false` only if your controller uses a self-signed certificate and you can't use `OMADA_CA_CERT`. `true`/`false` (also `yes`/`no`, `1`/`0`, `on`/`off`); any other value is a configuration error |
+| `OMADA_CA_CERT` | Optional. Path to the controller's own certificate, or the CA that signed it, in PEM format. Takes precedence over `OMADA_VERIFY_SSL` |
+| `OMADA_ALLOW_HTTP` | Optional. Set to `true` to silence the warning shown when `OMADA_URL` starts with `http://` |
 | `RUCKUS_CLIENT_ID` | Ruckus One portal → Administration → Account Management → Settings → Application Tokens |
 | `RUCKUS_CLIENT_SECRET` | Same location as Client ID |
 | `RUCKUS_TENANT_ID` | The 32-character hex string in the Ruckus One portal URL: `https://ruckus.cloud/{tenant_id}/t/dashboard` |
@@ -145,7 +151,7 @@ python Firewalla-sync.py --platform ruckus --force-all --dry-run
 | **Not found** | Device exists in Firewalla but is unknown to this platform (e.g. a wired-only device on a WiFi-only controller) |
 | **Skipped** | Nothing in the name is valid on this platform (e.g. an emoji-only name on Ruckus One). Shown only when it happens; it is not a failure and does not change the exit code |
 | **Failed** | Push was attempted but the platform returned an error |
-| **Not attempted** | Devices left untouched because the platform stopped answering (see below). Shown only when it happens |
+| **Not attempted** | Devices left untouched because the platform stopped answering or an error ended its sync early (see [Notes](#notes)). Shown only when it happens |
 
 On every platform, each updated device is listed in green as `[UPDATED]` with its
 MAC and the name that was pushed, alongside the yellow `[NOT FOUND]` and
@@ -167,16 +173,16 @@ class UniFiPlatform(Platform):
     def platform_name(self) -> str:
         return 'UniFi'
 
-    def set_device_name(self, mac: str, name: str) -> str:
+    def set_device_name(self, mac: str, name: str) -> Outcome:
         # mac is lowercase colon-separated, name is already sanitized
         ...
-        return 'updated'   # or 'not_found', 'failed', or 'unreachable' (no answer)
+        return Outcome.UPDATED   # or NOT_FOUND, FAILED, or UNREACHABLE (no usable answer)
 ```
 
 ### 2. Register it
 
 ```python
-# In PLATFORM_REGISTRY at the bottom of the file:
+# In PLATFORM_REGISTRY, below the platform classes:
 PLATFORM_REGISTRY: dict[str, type[Platform]] = {
     'omada':  OmadaPlatform,
     'ruckus': RuckusPlatform,
@@ -205,7 +211,7 @@ dry-run support, and summary output are all handled automatically.
 | --- | --- | --- |
 | `sanitize_name(name)` | Returns name unchanged | The platform has naming restrictions (e.g. no spaces, max length) |
 | `fetch_known_macs()` | `None` (sync all) | You want to limit syncing to MACs the platform already knows about |
-| `fetch_existing_names()` | `{}` (always push) | The platform's API lets you read current names for skip-if-unchanged. Return `None` if the names can't be read |
+| `fetch_existing_names()` | `{}` (always push) | The platform's API lets you read current names for skip-if-unchanged |
 
 See the module docstring at the top of `Firewalla-sync.py` for the full
 step-by-step guide.
@@ -222,17 +228,24 @@ step-by-step guide.
   hyphen-separated (`aa-bb-cc-dd-ee-ff`) as required by the Omada API
 - Leading hyphens are stripped from device names (the Omada API treats them as
   invalid), along with any space that follows them (`- Kitchen` → `Kitchen`)
-- Current client names are read first and unchanged names are skipped. If the
-  client list can't be read, a warning is printed and every name is pushed
+- The controller's client list is read first. Unchanged names are skipped, and
+  devices missing from the list are reported as `[NOT FOUND]` without a request
+  for each. If the list can't be read, a warning is printed and every name is
+  pushed
 - `--dry-run` logs in to the controller, so it also verifies `OMADA_URL`,
-  credentials and `OMADA_SITE`. Devices missing from the controller's client
-  list are previewed as `[NOT FOUND]`, as a real run would report them
+  credentials and `OMADA_SITE`
 - All HTTP requests have a 10-second timeout with one automatic retry on
   transient connection errors
 - The script logs out of the controller when it finishes, and logs in again
   once if the controller ends the session mid-run
-- Set `OMADA_VERIFY_SSL=false` when the controller uses a self-signed TLS certificate
-  (common for software controllers on a LAN); doing so suppresses urllib3 warnings
+- If the controller uses a self-signed TLS certificate (common on a LAN), save
+  that certificate as a PEM file and set `OMADA_CA_CERT` to its path, so the
+  script still checks that it is talking to your controller. The host in
+  `OMADA_URL` must match a name or IP address in the certificate
+- If that isn't possible, set `OMADA_VERIFY_SSL=false`. The connection is still
+  encrypted, but the controller's identity is not checked
+- An `http://` address in `OMADA_URL` sends the Omada password unencrypted, so a
+  warning is printed. Set `OMADA_ALLOW_HTTP=true` to silence it
 
 ### Ruckus One
 
@@ -242,9 +255,11 @@ step-by-step guide.
   underscores are trimmed, max 255 characters
 - A name with nothing left after sanitizing (an emoji, or a name written
   entirely in a non-Latin script) is listed as `[SKIPPED]` and not synced
-- By default, only WiFi clients that have connected to a Ruckus AP are synced —
-  wired-only devices and devices Ruckus has never seen are reported as "not found"
-- `--force-all` skips the WiFi client MAC lookup and attempts to push every
+- By default, two groups are synced: WiFi clients connected right now, and any
+  device that already has an alias in Ruckus One, even if it is offline or wired.
+  All other devices are reported as "not found"; a WiFi device without an alias
+  gets one on a run while it is connected
+- `--force-all` skips the WiFi client lookup and attempts to push every
   Firewalla device; skip-if-unchanged still applies, so already-correct aliases
   are not re-pushed
 - MACs returned by Ruckus are normalized (case and `-`, `:` or `.` separators)
@@ -290,13 +305,16 @@ goes to stdout; error messages go to stderr — both are captured, in order, by
 | `Ruckus One still rejects the token after signing in again` | The token is valid but lacks permission | Check the Application Token's role in the Ruckus One portal |
 | `Firewalla rejected the API token` | Wrong or revoked token | Check `FIREWALLA_API_TOKEN` in `secrets.conf` |
 | `Omada: … answered …, but not as an Omada controller` | `OMADA_URL` points at a different web server or the wrong port | Check `OMADA_URL`, including the port (usually `8043`) |
-| `stopped after 3 connection failures in a row` | The platform went offline during the run | Nothing is lost; the next run syncs the devices that were not attempted |
+| `stopped after 3 devices in a row got no answer` | The platform went offline or was overloaded during the run | Nothing is lost; the next run syncs the devices that were not attempted |
 | All devices `[NOT FOUND]` on Omada | Controller unreachable or wrong site name | Verify `OMADA_URL` is reachable and `OMADA_SITE` matches a site in the controller UI |
 | `Omada login failed (code …)` | Wrong username or password | Check `OMADA_USERNAME` / `OMADA_PASSWORD` in `secrets.conf` |
-| `TLS certificate verification failed` on Omada | Self-signed controller certificate | Set `OMADA_VERIFY_SSL=false` in `secrets.conf` |
+| `TLS certificate verification failed` on Omada | Self-signed controller certificate, or `OMADA_URL` doesn't match a name in the certificate | Set `OMADA_CA_CERT` to the controller's certificate, or `OMADA_VERIFY_SSL=false`, in `secrets.conf` |
+| `OMADA_CA_CERT file '…' was not found` | Wrong path, or a relative path while running from another folder | Use the full path to the certificate file |
+| `OMADA_URL uses http://` | The Omada password is sent unencrypted | Use the controller's `https://` address, or set `OMADA_ALLOW_HTTP=true` to accept the risk |
 | `could not read Omada client names` | Controller API didn't return the client list | Sync still runs but pushes every name; check controller firmware is 5.1+ |
 | `'secrets.conf' is readable by other users` | File permissions too open | `chmod 600 secrets.conf` |
-| `… appears more than once in Firewalla` | Same MAC seen by several Firewalla boxes with different names | Rename the device consistently in Firewalla; the first name is used |
+| `Config file 'secrets.conf' could not be read` | The user running the script (e.g. a cron user) has no permission to read it | Run the script as the file's owner, or change the owner with `chown` |
+| `… appears more than once in Firewalla` | Same MAC seen by several Firewalla boxes with different names | Rename the device consistently in Firewalla; until then, the alphabetically first name is used |
 | `Done with errors (exit code 4)` | Some devices failed to update | See the `[FAILED]` lines and warnings above it |
 | `/clients returned N clients, but none had a readable 'mac' field` | Ruckus One changed its client list format | Nothing was synced to Ruckus One; the script needs updating for the new format |
 | `'secrets.conf' is not valid UTF-8 text` | The file was saved in another encoding | Re-save `secrets.conf` as UTF-8 |
@@ -323,9 +341,10 @@ goes to stdout; error messages go to stderr — both are captured, in order, by
   transient connection errors. A `429`, `502`, `503` or `504` reply is retried
   up to twice, waiting as long as the server asks (`Retry-After`, capped at
   30 seconds) or 2 then 4 seconds
-- If a platform fails to answer for three devices in a row, the script stops
-  syncing that platform, reports the rest as "Not attempted" and exits with
-  code `3`, rather than waiting out a timeout for every remaining device
+- If three devices in a row get no usable answer from a platform (a connection
+  error, a timeout, or one of the replies above even after the retries), the
+  script stops syncing that platform, reports the rest as "Not attempted" and
+  exits with code `3`, rather than waiting out the delays for every device left
 - Firewalla entries that can't be used (no name, invalid MAC, unexpected
   format) are counted on an `Ignored … Firewalla entries` line. VPN peers,
   which have no MAC, are counted here; `--quiet` hides the line
@@ -354,7 +373,7 @@ Markdown:
 
 ```bash
 pip install ruff
-ruff check Firewalla-sync.py
+ruff check .
 markdownlint-cli2 "*.md"
 ```
 

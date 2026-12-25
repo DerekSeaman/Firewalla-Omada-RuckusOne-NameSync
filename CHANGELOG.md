@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Omada: `OMADA_CA_CERT` trusts the controller's own certificate, so a
+  self-signed controller can be verified instead of turning verification off.
+- Omada: a warning when `OMADA_URL` uses `http://`, which sends the password
+  unencrypted. `OMADA_ALLOW_HTTP=true` silences it.
+
+### Changed
+
+- Ruckus One: devices that already have an alias are kept up to date even when
+  they are offline or wired, not only while connected to WiFi.
+- Omada: devices missing from the controller's client list are reported as
+  `[NOT FOUND]` without a request for each.
+- When several Firewalla boxes have different names for one device, the
+  alphabetically first name is used, so the result no longer depends on the
+  order Firewalla lists the boxes in.
+- `429`, `502`, `503` and `504` replies that outlast their retries now count
+  towards the three devices in a row after which a platform is abandoned.
+- The summary line is printed even when an error ends a platform's sync early.
+- A `secrets.conf` that exists but can't be read gives its own error instead of
+  "not found".
+- Ruckus One: a sign-in reply without a token lists only its field names, not
+  its contents.
+
 ## 1.3.1
 
 ### Changed

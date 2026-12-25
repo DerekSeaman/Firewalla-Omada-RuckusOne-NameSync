@@ -11,11 +11,11 @@ Currently supported platforms
 Adding a new platform
 ---------------------
 1.  Subclass ``Platform`` and set ``platform_name``.
-2.  Implement ``set_device_name(mac, name) -> str``:
+2.  Implement ``set_device_name(mac, name) -> Outcome``:
       ``mac``  is lowercase colon-separated.
       ``name`` is already sanitized by ``sanitize_name``.
-      Return one of: ``'updated'``, ``'not_found'``, ``'failed'``, or
-      ``'unreachable'`` when the platform did not answer at all.
+      Return ``Outcome.UPDATED``, ``NOT_FOUND``, ``FAILED``, or
+      ``UNREACHABLE`` when the platform gave no usable answer.
 3.  Override ``sanitize_name(name) -> str`` if the platform has naming
     restrictions. Return an empty string if the name cannot be made
     valid — the device will be reported as SKIPPED (not a failure).
@@ -24,8 +24,7 @@ Adding a new platform
     sync for every device; return a set to restrict to those MACs only.
 5.  Override ``fetch_existing_names() -> dict[str, str]`` to enable skip-if-unchanged.
     Return a dict of lowercase colon-separated MAC -> current sanitized name
-    (``_normalize_mac`` converts other MAC formats), or ``None`` if the
-    names could not be read.
+    (``_normalize_mac`` converts other MAC formats).
 6.  Add required ``secrets.conf`` keys to ``PLATFORM_REQUIRED_KEYS``.
 7.  Register your class in ``PLATFORM_REGISTRY``.
 
@@ -44,6 +43,8 @@ import traceback
 import unicodedata
 import warnings
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import Enum
 
 import requests
 
@@ -103,9 +104,10 @@ _RETRY_STATUSES     = frozenset({429, 502, 503, 504})
 _MAX_STATUS_RETRIES = 2    # extra attempts after one of those replies
 _MAX_RETRY_WAIT     = 30   # seconds; cap on a Retry-After the server asks for
 
-# Consecutive connection failures after which a platform is abandoned for
-# this run, instead of waiting out two timeouts for every remaining device.
-_MAX_CONNECTION_FAILURES = 3
+# Devices in a row with no usable answer (connection error, timeout, or a
+# 429/5xx that outlasted its retries) after which a platform is abandoned
+# for this run, instead of waiting out the same delays for every device left.
+_MAX_UNANSWERED = 3
 
 # Allowlist for RUCKUS_REGION — any other value is rejected at startup.
 _RUCKUS_VALID_REGIONS     = frozenset({'us', 'eu', 'asia'})
@@ -148,6 +150,39 @@ class SyncError(Exception):
     def __init__(self, message: str, exit_code: int = EXIT_CONFIG_ERROR) -> None:
         super().__init__(message)
         self.exit_code = exit_code
+
+
+class Outcome(str, Enum):
+    """Result of pushing one device name; returned by ``set_device_name``.
+
+    A ``str`` subclass, so a platform that returns the plain strings
+    (``'updated'``, ``'not_found'``…) keeps working.
+    """
+
+    UPDATED     = 'updated'       # name pushed successfully
+    NOT_FOUND   = 'not_found'     # MAC is not known to the platform
+    UNREACHABLE = 'unreachable'   # no usable answer: connection error, timeout,
+                                  # or a 429/5xx that outlasted its retries
+    FAILED      = 'failed'        # any other error
+
+
+@dataclass
+class SyncCounts:
+    """One platform's tally, shown in its summary line."""
+
+    total: int
+    updated: int = 0
+    unchanged: int = 0
+    not_found: int = 0
+    skipped: int = 0
+    failed: int = 0
+
+    @property
+    def not_attempted(self) -> int:
+        """Devices never reached because the run ended early."""
+        handled = (self.updated + self.unchanged + self.not_found
+                   + self.skipped + self.failed)
+        return self.total - handled
 
 
 # ---------------------------------------------------------------------------
@@ -210,6 +245,34 @@ def _describe_error(exc: Exception) -> str:
     return str(exc)
 
 
+def _no_usable_answer(exc: Exception) -> bool:
+    """True if ``exc`` means the service is down or overloaded, not that it refused."""
+    return (isinstance(exc, (requests.exceptions.ConnectionError,
+                             requests.exceptions.Timeout))
+            or _status_of(exc) in _RETRY_STATUSES)
+
+
+def _paginate(fetch_page, first_page: int = 0, what: str = 'results'):
+    """Yield each page's rows from ``fetch_page(page) -> (rows, is_last)``.
+
+    Stops when ``is_last`` is true, on an empty page, or on a page identical
+    to the one before it (the API ignoring the page number). A short page is
+    not the end, because the API may cap the page size below what was asked
+    for; nor is a page of already-seen rows, because a row can be listed twice.
+    Gives up with a warning after ``_MAX_PAGES`` pages.
+    """
+    previous = None
+    for page in range(first_page, first_page + _MAX_PAGES):
+        rows, is_last = fetch_page(page)
+        if not rows or rows == previous:
+            return
+        yield rows
+        if is_last:
+            return
+        previous = rows
+    print(f"\n  Warning: stopped after {_MAX_PAGES} pages of {what}.", file=sys.stderr)
+
+
 def _normalize_mac(mac: object) -> str:
     """Return ``mac`` as lowercase colon-separated, or ``''`` if it isn't a MAC.
 
@@ -242,12 +305,22 @@ def load_config() -> configparser.SectionProxy:
     """
     config = configparser.ConfigParser(interpolation=None)
     try:
-        # utf-8-sig: read UTF-8 whatever the locale, and tolerate a leading BOM
-        if not config.read(CONFIG_FILE, encoding='utf-8-sig'):
-            print(f"Error: Config file '{CONFIG_FILE}' not found.", file=sys.stderr)
-            print(f"       Copy secrets.conf.example to {CONFIG_FILE} "
-                  f"and fill in your values.", file=sys.stderr)
-            sys.exit(EXIT_CONFIG_ERROR)
+        # Opened here rather than with config.read(), which treats a file it
+        # can't open as missing. utf-8-sig: read UTF-8 whatever the locale,
+        # and tolerate a leading BOM.
+        with open(CONFIG_FILE, encoding='utf-8-sig') as config_file:
+            config.read_file(config_file)
+    except FileNotFoundError:
+        print(f"Error: Config file '{CONFIG_FILE}' not found.", file=sys.stderr)
+        print(f"       Copy secrets.conf.example to {CONFIG_FILE} "
+              f"and fill in your values.", file=sys.stderr)
+        sys.exit(EXIT_CONFIG_ERROR)
+    except OSError as e:
+        print(f"Error: Config file '{CONFIG_FILE}' could not be read "
+              f"({e.strerror or e}).", file=sys.stderr)
+        print("       Check that the user running this script may read it.",
+              file=sys.stderr)
+        sys.exit(EXIT_CONFIG_ERROR)
     except configparser.MissingSectionHeaderError:
         print(f"Error: '{CONFIG_FILE}' is missing a [DEFAULT] section header.",
               file=sys.stderr)
@@ -372,24 +445,35 @@ def fetch_firewalla_devices(
 
 
 def drop_duplicate_macs(devices: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Keep the first device for each MAC, warning when duplicates disagree on the name.
+    """Keep one device per MAC, warning when duplicates disagree on the name.
 
     The same MAC can appear more than once when an MSP account has several
     Firewalla boxes that have each seen the device. Pushing every copy would
     flip the platform's name back and forth on each run.
+
+    When the names differ, the alphabetically first one is used. That choice
+    doesn't depend on the order Firewalla lists the boxes in, so the name
+    pushed stays the same from run to run.
     """
-    first_name: dict[str, str] = {}
-    unique = []
+    names_by_mac: dict[str, list[str]] = {}   # lowercase MAC -> distinct names
+    first_seen: list[str] = []                # MACs as written, in input order
     for name, mac in devices:
         key = mac.lower()
-        if key in first_name:
-            if first_name[key] != name:
-                print(f"Warning: {mac} appears more than once in Firewalla "
-                      f"('{first_name[key]}', '{name}'); using '{first_name[key]}'.",
-                      file=sys.stderr)
-            continue
-        first_name[key] = name
-        unique.append((name, mac))
+        if key not in names_by_mac:
+            names_by_mac[key] = []
+            first_seen.append(mac)
+        if name not in names_by_mac[key]:
+            names_by_mac[key].append(name)
+
+    unique = []
+    for mac in first_seen:
+        names = names_by_mac[mac.lower()]
+        chosen = min(names, key=lambda n: (n.casefold(), n))
+        if len(names) > 1:
+            listed = ', '.join(f"'{n}'" for n in names)
+            print(f"Warning: {mac} appears more than once in Firewalla "
+                  f"({listed}); using '{chosen}'.", file=sys.stderr)
+        unique.append((chosen, mac))
     return unique
 
 
@@ -404,12 +488,6 @@ class Platform(ABC):
     Subclass this to add support for a new platform. See the module
     docstring for the step-by-step guide.
     """
-
-    # Set True in a subclass whose fetch_existing_names() returns every client
-    # the platform knows about. --dry-run then reports a device missing from
-    # that list as NOT FOUND, instead of previewing an update the platform
-    # would reject. Real runs still ask the platform about every device.
-    existing_names_cover_all_clients = False
 
     def __init__(
         self,
@@ -446,34 +524,25 @@ class Platform(ABC):
         """
         return None
 
-    def fetch_existing_names(self) -> dict[str, str] | None:
+    def fetch_existing_names(self) -> dict[str, str]:
         """Return a dict of lowercase MAC → current sanitized name.
 
         Used for skip-if-unchanged optimisation. Devices whose current name
         already matches the sanitized Firewalla name will not be pushed again.
         Return ``{}`` (the default) to always push every candidate device.
-
-        Return ``None`` when the names could not be read. Every device is
-        still pushed, but unlike ``{}`` it does not claim that the platform
-        has no clients (see ``existing_names_cover_all_clients``).
         """
         return {}
 
     @abstractmethod
-    def set_device_name(self, mac: str, name: str) -> str:
+    def set_device_name(self, mac: str, name: str) -> Outcome:
         """Push a sanitized device name to the platform.
 
         Args:
             mac:  Lowercase colon-separated MAC address.
             name: Already-sanitized device name (output of ``sanitize_name``).
 
-        Returns one of:
-            ``'updated'``      — name pushed successfully.
-            ``'not_found'``    — MAC is not known to this platform.
-            ``'unreachable'``  — the platform did not answer (connection error
-                                 or timeout). Counted as failed; several in a
-                                 row end this platform's run.
-            ``'failed'``       — any other error.
+        Returns an ``Outcome``. ``UNREACHABLE`` counts as failed, and several
+        in a row end this platform's run.
         """
 
     def close(self) -> None:
@@ -489,110 +558,97 @@ class Platform(ABC):
         Returns the number of devices that failed to update. Raises
         ``SyncError`` if the platform stops answering part-way through.
         """
-        total = len(devices)
+        counts = SyncCounts(total=len(devices))
         print(f"\n--- {self.platform_name} ---")
 
         known_macs     = self.fetch_known_macs()
-        existing_names = self.fetch_existing_names()
-        names_were_read = existing_names is not None
-        if existing_names is None:
-            existing_names = {}
+        existing_names = self.fetch_existing_names() or {}
 
         print(f"Syncing to {self.platform_name}...")
-        updated = unchanged = not_found = failed = skipped = not_attempted = 0
-        connection_failures = 0   # in a row; any answer resets it
+        unanswered = 0   # devices in a row with no usable answer
 
-        for index, (name, mac) in enumerate(devices):
-            mac_lower = mac.lower()
+        try:
+            for name, mac in devices:
+                mac_lower = mac.lower()
 
-            # Skip if platform doesn't know this device
-            if known_macs is not None and mac_lower not in known_macs:
-                not_found += 1
-                if not self.quiet:
-                    print(f"  {YELLOW}[NOT FOUND]{RESET} {mac}  {name}")
-                continue
-
-            sanitized = self.sanitize_name(name)
-            if not sanitized:
-                # Nothing the platform accepts is left of the name. That is a
-                # property of the name, not a sync failure, so it must not
-                # turn every run into exit code 4.
-                skipped += 1
-                if not self.quiet:
-                    print(f"  {YELLOW}[SKIPPED]  {RESET} {mac}  {name}"
-                          f"  (no characters {self.platform_name} accepts)")
-                continue
-
-            # Skip if already up to date
-            if existing_names.get(mac_lower) == sanitized:
-                unchanged += 1
-                continue
-
-            if self.dry_run:
-                if (self.existing_names_cover_all_clients and names_were_read
-                        and mac_lower not in existing_names):
-                    not_found += 1
+                # Skip if platform doesn't know this device
+                if known_macs is not None and mac_lower not in known_macs:
+                    counts.not_found += 1
                     if not self.quiet:
                         print(f"  {YELLOW}[NOT FOUND]{RESET} {mac}  {name}")
                     continue
-                suffix = f"  →  '{sanitized}'" if sanitized != name else ''
-                print(f"  [DRY RUN]  {mac}  {name}{suffix}")
-                updated += 1
-                continue
 
-            result = self.set_device_name(mac_lower, sanitized)
-            connection_failures = connection_failures + 1 if result == 'unreachable' else 0
-            if result == 'updated':
-                updated += 1
-                if not self.quiet:
-                    print(f"  {GREEN}[UPDATED]  {RESET} {mac}  {sanitized}")
-            elif result == 'not_found':
-                not_found += 1
-                if not self.quiet:
-                    print(f"  {YELLOW}[NOT FOUND]{RESET} {mac}  {name}")
-            else:
-                failed += 1
-                print(f"  {RED}[FAILED]   {RESET} {mac}  {name}")
+                sanitized = self.sanitize_name(name)
+                if not sanitized:
+                    # Nothing the platform accepts is left of the name. That
+                    # is a property of the name, not a sync failure, so it
+                    # must not turn every run into exit code 4.
+                    counts.skipped += 1
+                    if not self.quiet:
+                        print(f"  {YELLOW}[SKIPPED]  {RESET} {mac}  {name}"
+                              f"  (no characters {self.platform_name} accepts)")
+                    continue
 
-            if connection_failures >= _MAX_CONNECTION_FAILURES:
-                # The platform is down. Each further device would wait out
-                # two timeouts, long enough to run into the next cron run.
-                not_attempted = total - index - 1
-                break
+                # Skip if already up to date
+                if existing_names.get(mac_lower) == sanitized:
+                    counts.unchanged += 1
+                    continue
 
-        self._print_summary(total, updated, unchanged, not_found, failed, skipped,
-                            not_attempted)
-        if connection_failures >= _MAX_CONNECTION_FAILURES:
+                if self.dry_run:
+                    suffix = f"  →  '{sanitized}'" if sanitized != name else ''
+                    print(f"  [DRY RUN]  {mac}  {name}{suffix}")
+                    counts.updated += 1
+                    continue
+
+                outcome = self.set_device_name(mac_lower, sanitized)
+                unanswered = unanswered + 1 if outcome == Outcome.UNREACHABLE else 0
+                if outcome == Outcome.UPDATED:
+                    counts.updated += 1
+                    if not self.quiet:
+                        print(f"  {GREEN}[UPDATED]  {RESET} {mac}  {sanitized}")
+                elif outcome == Outcome.NOT_FOUND:
+                    counts.not_found += 1
+                    if not self.quiet:
+                        print(f"  {YELLOW}[NOT FOUND]{RESET} {mac}  {name}")
+                else:
+                    counts.failed += 1
+                    print(f"  {RED}[FAILED]   {RESET} {mac}  {name}")
+
+                if unanswered >= _MAX_UNANSWERED:
+                    # The platform is down. Each further device would wait
+                    # out the same timeouts and retries, long enough to run
+                    # into the next cron run.
+                    break
+        finally:
+            # Printed even when an error ends the run early, so the log shows
+            # how far it got; "Not attempted" covers the rest.
+            self._print_summary(counts)
+
+        if unanswered >= _MAX_UNANSWERED:
             raise SyncError(
-                f"  {self.platform_name}: stopped after {_MAX_CONNECTION_FAILURES} "
-                f"connection failures in a row; {not_attempted} devices were not attempted.",
+                f"  {self.platform_name}: stopped after {_MAX_UNANSWERED} devices in a "
+                f"row got no answer; {counts.not_attempted} devices were not attempted.",
                 EXIT_API_ERROR,
             )
-        return failed
+        return counts.failed
 
-    def _print_summary(
-        self,
-        total: int,
-        updated: int,
-        unchanged: int,
-        not_found: int,
-        failed: int,
-        skipped: int = 0,
-        not_attempted: int = 0,
-    ) -> None:
+    def _print_summary(self, counts: SyncCounts) -> None:
         # "Skipped" and "Not attempted" are shown only when they happened, so
         # the usual line is unchanged
-        skipped_part = f"{YELLOW}Skipped: {skipped}{RESET}  |  " if skipped else ''
+        skipped_part = (
+            f"{YELLOW}Skipped: {counts.skipped}{RESET}  |  " if counts.skipped else ''
+        )
         not_attempted_part = (
-            f"  |  {RED}Not attempted: {not_attempted}{RESET}" if not_attempted else ''
+            f"  |  {RED}Not attempted: {counts.not_attempted}{RESET}"
+            if counts.not_attempted else ''
         )
         print(
             f"  {BOLD}Summary{RESET} — "
-            f"{GREEN}Updated {updated}/{total}{RESET}  |  "
-            f"{CYAN}Unchanged: {unchanged}{RESET}  |  "
-            f"{YELLOW}Not found: {not_found}{RESET}  |  "
+            f"{GREEN}Updated {counts.updated}/{counts.total}{RESET}  |  "
+            f"{CYAN}Unchanged: {counts.unchanged}{RESET}  |  "
+            f"{YELLOW}Not found: {counts.not_found}{RESET}  |  "
             f"{skipped_part}"
-            f"{RED}Failed: {failed}{RESET}"
+            f"{RED}Failed: {counts.failed}{RESET}"
             f"{not_attempted_part}"
         )
 
@@ -615,12 +671,12 @@ class OmadaPlatform(Platform):
     OMADA_PASSWORD    Admin password
     OMADA_SITE        Site name to sync (default: Default)
     OMADA_VERIFY_SSL  Set to 'false' to skip TLS certificate verification (default: true)
+    OMADA_CA_CERT     Path to the controller's certificate (PEM). Lets a self-signed
+                      controller be verified instead of turning verification off
+    OMADA_ALLOW_HTTP  Set to 'true' to silence the warning about an http:// URL
 
     Controller firmware 5.1+ is required.
     """
-
-    # insight/clients lists every client the controller knows about
-    existing_names_cover_all_clients = True
 
     def __init__(
         self,
@@ -632,6 +688,8 @@ class OmadaPlatform(Platform):
         super().__init__(config, dry_run, quiet, force_all)
         self._authenticated = False
         self._relogged_in = False
+        self._client_names: dict[str, str] | None = None
+        self._client_names_loaded = False
         self._controller_id: str | None = None
         self._site_id: str | None = None
 
@@ -639,6 +697,11 @@ class OmadaPlatform(Platform):
         if not url.lower().startswith(('http://', 'https://')):
             url = 'https://' + url
         self._url = url
+        allow_http = config.get('OMADA_ALLOW_HTTP', '').lower().strip() in _TRUE_VALUES
+        if url.lower().startswith('http://') and not allow_http:
+            print("Warning: OMADA_URL uses http://, so the Omada password is sent "
+                  "unencrypted. Use https://, or set OMADA_ALLOW_HTTP=true to "
+                  "silence this warning.", file=sys.stderr)
 
         self._username = config.get('OMADA_USERNAME', '')
         self._password = config.get('OMADA_PASSWORD', '')
@@ -652,7 +715,18 @@ class OmadaPlatform(Platform):
                 "Must be 'true' or 'false'.",
                 EXIT_CONFIG_ERROR,
             )
-        self._verify_ssl = verify in _TRUE_VALUES
+        # What requests' `verify` gets: True, False, or the path of a
+        # certificate to trust. A pinned certificate keeps the identity check
+        # that OMADA_VERIFY_SSL=false gives up, so it takes precedence.
+        self._verify: bool | str = verify in _TRUE_VALUES
+        ca_cert = config.get('OMADA_CA_CERT', '').strip()
+        if ca_cert:
+            if not os.path.isfile(ca_cert):
+                raise SyncError(
+                    f"Error: OMADA_CA_CERT file '{ca_cert}' was not found.",
+                    EXIT_CONFIG_ERROR,
+                )
+            self._verify = ca_cert
 
         # Persistent session for cookie-based auth and HTTP keep-alive
         self._session = requests.Session()
@@ -684,15 +758,16 @@ class OmadaPlatform(Platform):
         """Perform an Omada REST request and return the full parsed JSON body.
 
         Raises ``ValueError`` if the body is not a JSON object, so callers can
-        rely on ``dict`` methods.
+        rely on ``dict`` methods, and ``HTTPError`` if the controller is still
+        answering 429/502/503/504 after the retries.
 
         When SSL verification is disabled, the InsecureRequestWarning is
         suppressed only for this call via a warnings context manager, avoiding
         the global side-effect of urllib3.disable_warnings().
         """
-        kwargs['verify'] = self._verify_ssl
+        kwargs['verify'] = self._verify
         kwargs.setdefault('timeout', _OMADA_REQUEST_TIMEOUT)
-        if not self._verify_ssl:
+        if self._verify is False:
             import urllib3  # noqa: PLC0415
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', urllib3.exceptions.InsecureRequestWarning)
@@ -701,6 +776,10 @@ class OmadaPlatform(Platform):
                 )
         else:
             resp = _request_with_retry(lambda: self._session.request(method, url, **kwargs))
+        if resp.status_code in _RETRY_STATUSES:
+            # Still overloaded or unavailable after the retries. Raise rather
+            # than parse an error page, so callers see it as "no answer".
+            raise requests.exceptions.HTTPError(f"HTTP {resp.status_code}", response=resp)
         data = resp.json()
         if not isinstance(data, dict):
             raise ValueError(f"expected a JSON object, got {type(data).__name__}")
@@ -850,55 +929,57 @@ class OmadaPlatform(Platform):
     # Platform hooks
     # ------------------------------------------------------------------
 
-    def fetch_existing_names(self) -> dict[str, str] | None:
-        """Fetch current client names for skip-if-unchanged detection.
+    def _client_names_or_none(self) -> dict[str, str] | None:
+        """Current client names by MAC, read once per run.
+
+        The controller's client list covers every client it knows about, so
+        it answers both "which devices exist" and "what are they called".
+        Returns ``None`` (after a warning) if the list can't be read.
 
         Authenticating here, before any device is processed, also means
         ``--dry-run`` verifies the controller URL, credentials and site name.
-
-        If the client list can't be read, returns ``None`` with a warning so
-        every device is pushed (the pre-1.3.0 behaviour) instead of aborting.
         """
+        if self._client_names_loaded:
+            return self._client_names
+        self._client_names_loaded = True
+
         self._authenticate()
         url = self._api_url('insight/clients', site=True)
         names: dict[str, str] = {}
         rows_seen = 0
-        previous_rows = None
+
+        def fetch_page(page: int):
+            nonlocal rows_seen
+            data = self._authed_request('get', url, params={
+                'currentPage': page, 'currentPageSize': _OMADA_PAGE_SIZE,
+            })
+            if data.get('errorCode', -1) != 0:
+                raise ValueError(f"error {data.get('errorCode')}: {data.get('msg', '')}")
+            result = data.get('result')
+            if not isinstance(result, dict):
+                raise ValueError("the reply has no result object")
+            rows = result.get('data') or []
+            if not isinstance(rows, list):
+                raise ValueError(f"the client list is a {type(rows).__name__}, not a list")
+            # Count the rows actually returned rather than assuming full
+            # pages: the controller may cap the page size below what was
+            # requested, and may not report totalRows at all.
+            rows_seen += len(rows)
+            total = result.get('totalRows')
+            return rows, isinstance(total, int) and rows_seen >= total
 
         print("  Fetching existing client names...", end=' ', flush=True)
         try:
-            for page in range(1, _MAX_PAGES + 1):
-                data = self._authed_request('get', url, params={
-                    'currentPage': page, 'currentPageSize': _OMADA_PAGE_SIZE,
-                })
-                if data.get('errorCode', -1) != 0:
-                    raise ValueError(f"error {data.get('errorCode')}: {data.get('msg', '')}")
-                result = data.get('result')
-                if not isinstance(result, dict):
-                    raise ValueError("the reply has no result object")
-                rows = result.get('data') or []
-                if not isinstance(rows, list):
-                    raise ValueError(f"the client list is a {type(rows).__name__}, not a list")
+            for rows in _paginate(fetch_page, first_page=1, what='Omada clients'):
                 for client in rows:
                     if not isinstance(client, dict):
                         continue
                     mac  = _normalize_mac(client.get('mac'))
                     name = client.get('name')
-                    # Keep clients without a usable name too: --dry-run treats
-                    # a MAC missing from this dict as unknown to the controller.
+                    # Keep clients without a usable name too: a MAC missing
+                    # from this dict is treated as unknown to the controller.
                     if mac:
                         names[mac] = name if isinstance(name, str) else ''
-                # Count the rows actually returned rather than assuming full
-                # pages: the controller may cap the page size below what was
-                # requested, and may not report totalRows at all. A page that
-                # repeats the previous one means `currentPage` is being ignored.
-                rows_seen += len(rows)
-                total = result.get('totalRows')
-                if not rows or rows == previous_rows:
-                    break
-                if isinstance(total, int) and rows_seen >= total:
-                    break
-                previous_rows = rows
         except (requests.exceptions.RequestException, ValueError) as e:
             print("skipped")
             print(f"  Warning: could not read Omada client names ({_describe_error(e)}); "
@@ -906,30 +987,45 @@ class OmadaPlatform(Platform):
             return None
 
         print(f"{len(names)} found.")
+        self._client_names = names
         return names
 
-    def set_device_name(self, mac: str, name: str) -> str:
+    def fetch_known_macs(self) -> set | None:
+        """MACs in the controller's client list.
+
+        Devices outside it are reported as NOT FOUND without a request each.
+        ``None`` if the list can't be read: every device is then attempted
+        (the pre-1.3.0 behaviour) instead of aborting.
+        """
+        names = self._client_names_or_none()
+        return set(names) if names is not None else None
+
+    def fetch_existing_names(self) -> dict[str, str]:
+        """Current client names for skip-if-unchanged detection."""
+        return self._client_names_or_none() or {}
+
+    def set_device_name(self, mac: str, name: str) -> Outcome:
         """PATCH the client alias via the Omada REST API."""
         self._authenticate()
         mac_hyphen = mac.replace(':', '-')
         url = self._api_url(f"clients/{mac_hyphen}", site=True)
         try:
             data = self._authed_request('patch', url, json={'name': name})
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            print(f"  Warning: Omada did not answer for {mac} ({_describe_error(e)}).",
-                  file=sys.stderr)
-            return 'unreachable'
         except (requests.exceptions.RequestException, ValueError) as e:
+            if _no_usable_answer(e):
+                print(f"  Warning: Omada did not answer for {mac} ({_describe_error(e)}).",
+                      file=sys.stderr)
+                return Outcome.UNREACHABLE
             print(f"  Warning: Omada request failed for {mac} ({_describe_error(e)}).",
                   file=sys.stderr)
-            return 'failed'
+            return Outcome.FAILED
         code = data.get('errorCode', -1)
         if code == 0:
-            return 'updated'
+            return Outcome.UPDATED
         if code == _OMADA_NOT_FOUND_CODE:
-            return 'not_found'
+            return Outcome.NOT_FOUND
         print(f"  Omada error {code} for {mac}: {data.get('msg', '')}", file=sys.stderr)
-        return 'failed'
+        return Outcome.FAILED
 
     def close(self) -> None:
         """Log out, so each run doesn't leave a session open on the controller."""
@@ -977,6 +1073,7 @@ class RuckusPlatform(Platform):
         super().__init__(config, dry_run, quiet, force_all)
         self._authenticated = False
         self._reauthenticated = False
+        self._alias_cache: dict[str, str] | None = None
 
         region = config.get('RUCKUS_REGION', 'us').lower().strip()
         if region not in _RUCKUS_VALID_REGIONS:
@@ -1083,10 +1180,10 @@ class RuckusPlatform(Platform):
 
         if not token:
             print("FAILED")
-            # Truncate to avoid leaking sensitive fields the server may return
-            body_preview = response.text.strip()[:200]
+            # Only the field names: the reply may hold other tokens or secrets
+            fields = ', '.join(sorted(map(str, body))) if isinstance(body, dict) else ''
             raise SyncError(
-                f"  No access_token in response: {body_preview}",
+                f"  No access_token in response (fields returned: {fields or 'none'}).",
                 EXIT_AUTH_ERROR,
             )
 
@@ -1163,7 +1260,12 @@ class RuckusPlatform(Platform):
     # ------------------------------------------------------------------
 
     def fetch_known_macs(self) -> set | None:
-        """Return MAC addresses of devices that have connected to a Ruckus AP.
+        """Return the MACs Ruckus One will take an alias for.
+
+        That is every WiFi client in its client list, plus every MAC that
+        already has an alias. The client list holds only clients connected
+        right now, so on its own it would leave the alias of an offline or
+        wired device out of date for good.
 
         Returns ``None`` when ``--force-all`` is set, which causes the sync
         engine to attempt every Firewalla device regardless of whether Ruckus
@@ -1177,10 +1279,8 @@ class RuckusPlatform(Platform):
         url = f'{self._api_base}/clients'
         macs: set[str] = set()
         rows_seen = 0
-        previous_page = None
 
-        print("  Fetching WiFi clients...", end=' ', flush=True)
-        for page in range(_MAX_PAGES):
+        def fetch_page(page: int):
             try:
                 response = self._send(
                     'get', url, params={'page': page, 'size': _RUCKUS_PAGE_SIZE},
@@ -1190,31 +1290,22 @@ class RuckusPlatform(Platform):
             except (requests.exceptions.RequestException, ValueError) as e:
                 print("FAILED")
                 raise self._fetch_failure('fetching WiFi clients', e) from e
-
             if not isinstance(data, list):
                 print("FAILED")
                 raise SyncError(
                     f"  /clients returned {type(data).__name__} instead of a list.",
                     EXIT_API_ERROR,
                 )
+            return data, False   # no "last page" flag; an empty page ends it
 
-            rows_seen += len(data)
-            for client in data:
+        print("  Fetching WiFi clients...", end=' ', flush=True)
+        for rows in _paginate(fetch_page, what='WiFi clients'):
+            rows_seen += len(rows)
+            for client in rows:
                 if isinstance(client, dict):
                     mac = _normalize_mac(client.get('mac'))
                     if mac:
                         macs.add(mac)
-
-            # Stop on an empty page, or one identical to the page before it
-            # (the API ignoring `page`). A page of already-seen clients is not
-            # the end — the same client can be listed twice — and neither is a
-            # short page: the API may cap `size` below what was requested.
-            if not data or data == previous_page:
-                break
-            previous_page = data
-        else:
-            print(f"\n  Warning: stopped after {_MAX_PAGES} pages of WiFi clients.",
-                  file=sys.stderr)
 
         if rows_seen and not macs:
             # Clients came back but none could be read. Carrying on would
@@ -1227,17 +1318,18 @@ class RuckusPlatform(Platform):
             )
 
         print(f"{len(macs)} found.")
-        return macs
+        return macs | set(self._aliases())
 
-    def fetch_existing_names(self) -> dict[str, str]:
-        """Fetch all current client aliases for skip-if-unchanged detection."""
+    def _aliases(self) -> dict[str, str]:
+        """All current client aliases by MAC, read once per run."""
+        if self._alias_cache is not None:
+            return self._alias_cache
+
         self._authenticate()
         url = f'{self._api_base}/clients/aliases/query'
         aliases: dict[str, str] = {}
-        previous_content = None
 
-        print("  Fetching existing aliases...", end=' ', flush=True)
-        for page in range(_MAX_PAGES):
+        def fetch_page(page: int):
             try:
                 response = self._send(
                     'post', url, json={},
@@ -1249,7 +1341,6 @@ class RuckusPlatform(Platform):
             except (requests.exceptions.RequestException, ValueError) as e:
                 print("FAILED")
                 raise self._fetch_failure('fetching aliases', e) from e
-
             if not isinstance(data, dict):
                 print("FAILED")
                 raise SyncError(
@@ -1257,7 +1348,6 @@ class RuckusPlatform(Platform):
                     f"{type(data).__name__} instead of a dict.",
                     EXIT_API_ERROR,
                 )
-
             content = data.get('content') or []
             if not isinstance(content, list):
                 print("FAILED")
@@ -1266,7 +1356,12 @@ class RuckusPlatform(Platform):
                     f"{type(content).__name__} instead of a list.",
                     EXIT_API_ERROR,
                 )
+            # Only a literal `true` means the last page. If the flag is
+            # missing or isn't a boolean, paging runs until an empty page.
+            return content, data.get('last') is True
 
+        print("  Fetching existing aliases...", end=' ', flush=True)
+        for content in _paginate(fetch_page, what='aliases'):
             for client in content:
                 if not isinstance(client, dict):
                     continue
@@ -1275,20 +1370,15 @@ class RuckusPlatform(Platform):
                 if mac:
                     aliases[mac] = alias if isinstance(alias, str) else ''
 
-            # Only a literal `true` means the last page. If the flag is
-            # missing or isn't a boolean, keep going until a page is empty or
-            # repeats the one before it (the API ignoring `page`).
-            if data.get('last') is True or not content or content == previous_content:
-                break
-            previous_content = content
-        else:
-            print(f"\n  Warning: stopped after {_MAX_PAGES} pages of aliases.",
-                  file=sys.stderr)
-
         print(f"{len(aliases)} found.")
+        self._alias_cache = aliases
         return aliases
 
-    def set_device_name(self, mac: str, name: str) -> str:
+    def fetch_existing_names(self) -> dict[str, str]:
+        """Current client aliases for skip-if-unchanged detection."""
+        return self._aliases()
+
+    def set_device_name(self, mac: str, name: str) -> Outcome:
         """Set a client alias in Ruckus One. ``name`` is already sanitized."""
         url     = f'{self._api_base}/clients/aliases/{mac}'
         # deviceType must be 'WIFI' — Ruckus One aliases are WiFi-only;
@@ -1300,22 +1390,28 @@ class RuckusPlatform(Platform):
                 'put', url, json=payload,
                 headers={'Content-Type': 'application/json'},
             )
-            # The API normally answers 202 Accepted; treat any 2xx as success
-            if 200 <= response.status_code < 300:
-                return 'updated'
-            if response.status_code == 404:
-                return 'not_found'
-            print(f"  Warning: HTTP {response.status_code} for {mac}: "
-                  f"{response.text[:200]}", file=sys.stderr)
-            return 'failed'
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
-            print(f"  Warning: Ruckus One did not answer for {mac} ({_describe_error(e)}).",
-                  file=sys.stderr)
-            return 'unreachable'
         except requests.exceptions.RequestException as e:
-            print(f"  Warning: Ruckus One request failed for {mac} ({_describe_error(e)}).",
+            if _no_usable_answer(e):
+                print(f"  Warning: Ruckus One did not answer for {mac} "
+                      f"({_describe_error(e)}).", file=sys.stderr)
+                return Outcome.UNREACHABLE
+            print(f"  Warning: Ruckus One request failed for {mac} "
+                  f"({_describe_error(e)}).", file=sys.stderr)
+            return Outcome.FAILED
+
+        status = response.status_code
+        # The API normally answers 202 Accepted; treat any 2xx as success
+        if 200 <= status < 300:
+            return Outcome.UPDATED
+        if status == 404:
+            return Outcome.NOT_FOUND
+        if status in _RETRY_STATUSES:
+            # Still overloaded or unavailable after the retries
+            print(f"  Warning: Ruckus One is unavailable for {mac} (HTTP {status}).",
                   file=sys.stderr)
-            return 'failed'
+            return Outcome.UNREACHABLE
+        print(f"  Warning: HTTP {status} for {mac}: {response.text[:200]}", file=sys.stderr)
+        return Outcome.FAILED
 
 
 # ---------------------------------------------------------------------------
@@ -1389,7 +1485,8 @@ exit codes:
         help=(
             'Ruckus only: push all Firewalla devices to Ruckus One, '
             'even if their MAC has never connected to a Ruckus AP. '
-            'By default only known WiFi clients are synced.'
+            'By default only connected WiFi clients and devices that already '
+            'have an alias are synced.'
         ),
     )
     return parser.parse_args()
@@ -1487,5 +1584,14 @@ def main() -> None:
     print("\nDone.")
 
 
+def run() -> None:
+    """Entry point: ``main()``, with a clean exit instead of a traceback on Ctrl-C."""
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        sys.exit(130)   # 128 + SIGINT, the shell convention
+
+
 if __name__ == '__main__':
-    main()
+    run()
